@@ -5,13 +5,15 @@ searchable transcripts and structured summaries out — with sensitive
 ("work-mode") notes processed entirely on device, and cloud services available
 only as explicit, per-note opt-ins.
 
-Built and operated daily by its author as a replacement for dedicated
-recording hardware and its subscription. Three platforms, one TypeScript core,
-zero backend.
+Built and used by its author in place of dedicated recording hardware and its
+subscription. The desktop app is the product: macOS is the main platform
+and Windows is kept working on a test laptop. The iPhone app came first and is
+parked (November 2026); its shared TypeScript core lives on in the desktop app.
+No backend.
 
 | | |
 |---|---|
-| **Platforms** | iOS · macOS · Windows |
+| **Platforms** | macOS · Windows (iPhone app parked) |
 | **Backend** | None — local-first architecture |
 | **Search** | SQLite FTS5 over every spoken word, summary, decision, and open question |
 
@@ -20,8 +22,6 @@ zero backend.
 labels, processed and summarized entirely on device. Each action item carries
 the exact transcript excerpt that supports it, a timestamped Source link, and a
 review state.*
-
-![iOS record screen](screenshots/ios-1-record-home.png)
 
 ## Architecture
 
@@ -35,7 +35,7 @@ review state.*
                     └───────┬──────────┬───────────┘
                             │          │
         ┌───────────────────┤          ├────────────────────┐
-        │ iOS (Expo/RN)     │          │ Desktop (Electron) │
+        │ iOS (parked)      │          │ Desktop (Electron) │
         │                   │          │   macOS · Windows  │
         │ Apple Speech +    │          │ macOS: FluidAudio/ │
         │ SpeechAnalyzer    │          │  Parakeet ASR +    │
@@ -63,7 +63,7 @@ a cloud service.
 - **Work mode ON** aborts any cloud call already in flight for that note,
   clears its cloud opt-in, and routes all future transcription and
   summarization on-device ([`samples/workModeToggle.ts`](samples/workModeToggle.ts)).
-- On iOS, work-mode summaries run through Apple Foundation Models with a
+- In the parked iPhone app, work-mode summaries run through Apple Foundation Models with a
   deliberate failure policy: a missing model or a generation error lands the
   note safely with no summary — never an error state wired to a cloud retry
   ([`samples/workModeSummary.ts`](samples/workModeSummary.ts)).
@@ -103,7 +103,7 @@ the transcript or summary changed underneath it.
 
 ## Screenshots
 
-| iOS — structured summary | Desktop — diarized meeting |
+| iPhone app (parked) — structured summary | Desktop — diarized meeting |
 |---|---|
 | ![summary](screenshots/ios-3-note-summary.png) | ![console](screenshots/desktop-console-meeting.png) |
 
@@ -124,10 +124,20 @@ All screenshots show seeded demo data from the project's evidence harness.
 - **Shared schema, one migration chain** across React Native (expo-sqlite)
   and Electron (better-sqlite3) — the iOS suite stays green through every
   desktop schema change.
-- **Speaker persistence** (macOS): diarization clusters carry L2-normalized
-  centroid embeddings validated at the sidecar boundary (exact dimension,
-  finite, non-zero norm; invalid centroids degrade gracefully, capped per
-  note). Named speakers are recognized across meetings.
+- **Speaker persistence** (macOS and Windows): diarization clusters carry
+  L2-normalized centroid embeddings validated at the sidecar boundary (exact
+  dimension, finite, non-zero norm; invalid centroids degrade gracefully,
+  capped per note). Named speakers are recognized across meetings. Windows
+  gets its labels from sherpa-onnx with its own voice model, so a Mac voice and
+  a Windows voice are never matched to each other, and a failed model download
+  drops the labels, never the transcript.
+- **Custom word list**: a deterministic fix-up step after transcription
+  rewrites known wrong spellings of names and terms (longest trigger wins,
+  whole words only, idempotent), with an optional Soundex + bounded
+  Levenshtein pass and filler/stutter cleanup. The raw engine text is kept
+  beside the fixed text, and putting the original words back takes a two-click
+  confirm. On macOS the same list can also steer the recognizer itself through
+  opt-in custom-vocabulary rescoring. See [`samples/wordList.ts`](samples/wordList.ts).
 - **Sidecar lifecycle contract**: every native helper runs under a
   timeout/group-kill/drain wrapper, with progress-aware deadlines so a
   legitimate first-run model download isn't killed mid-fetch.
@@ -177,17 +187,25 @@ All screenshots show seeded demo data from the project's evidence harness.
   packed; only a running renderer proves it runs.
 - Windows port implemented against the same contracts — platform-branched
   process handling (tree-kill semantics, platform-aware hotkey defaults) with
-  the full test suite green on Windows.
+  the full test suite green on Windows. Its Whisper model is pinned by hash, its
+  downloads follow HTTPS-only redirects, and each transcription job gets its own temporary
+  folder, cleared only by the running instance.
+- **Electron fuses** set in the packaged macOS app.
+- **Summary model on demand**: browsing the library does not load the local
+  summary model; it loads when a summary is needed.
 
 ## About this repository
 
 This is a curated public window into a private project: the full source,
 history, and operational documentation stay private (consistent with the
 product's own privacy-first doctrine). The samples here are real, unmodified
-files from the codebase (refreshed 2026-09-21), chosen to show the
+files from the codebase (refreshed 2026-12-03), chosen to show the
 load-bearing design decisions.
 Full source available on request.
 
 Third-party engines used at runtime: [FluidAudio](https://github.com/FluidInference/FluidAudio)
 (Apache-2.0), [whisper.cpp](https://github.com/ggml-org/whisper.cpp) (MIT),
-[Ollama](https://ollama.com). The app is not affiliated with any of them.
+[sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) (Apache-2.0),
+[Ollama](https://ollama.com). The word list's fuzzy matching and filler cleanup
+are a clean-room adaptation of [cjpais/Handy](https://github.com/cjpais/Handy)
+(MIT). The app is not affiliated with any of them.

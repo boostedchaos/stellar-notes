@@ -14,11 +14,13 @@
  *   STELLAR_ASR_TIMEOUT_MS — per-invocation timeout (default 300000).
  */
 import { app } from 'electron';
-import { existsSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 
 import type { NewSegment } from '../db';
 import { MAX_SPEAKERS_PER_NOTE, validateEmbedding } from '../speakers';
+import type { MacVocabPayload } from '../wordList';
 import { runSidecar, SidecarError, type SidecarHandle } from './process';
 
 export interface Utterance {
@@ -106,8 +108,9 @@ function invocation(
   wavPath: string,
   asrOnly: boolean,
   speakers?: SpeakerMode,
+  extraMacFlags: string[] = [],
 ): { command: string; args: string[] } {
-  const flags = asrOnly ? ['--asr-only'] : speakerFlags(speakers);
+  const flags = [...(asrOnly ? ['--asr-only'] : speakerFlags(speakers)), ...(!isWin ? extraMacFlags : [])];
   const override = process.env.STELLAR_ASR_CMD;
   if (override) {
     const argv = JSON.parse(override) as string[];
@@ -120,6 +123,22 @@ function invocation(
     return { command: process.execPath, args: [asrBinaryPath(), wavPath, ...flags] };
   }
   return { command: asrBinaryPath(), args: [wavPath, ...flags] };
+}
+
+/** Parent of private per-job folders inside userData (Windows whisper-cli JSON and
+ *  macOS custom-vocabulary JSON). Owned by the user and cleaned after every job. */
+export function asrTmpRoot(): string {
+  return join(app.getPath('userData'), 'asr-tmp');
+}
+
+/** Remove every leftover per-job folder. Call once at startup, before any job runs:
+ *  a crash or a force-killed sidecar can leave a transcript or vocab JSON behind. */
+export function sweepAsrTmp(): void {
+  // Only the instance that holds the single-instance lock may clear the folder. A
+  // second launch that is about to quit must never remove a running job's files.
+  // (Test runs take no lock, so they skip the sweep.)
+  if (!app.hasSingleInstanceLock()) return;
+  try { rmSync(asrTmpRoot(), { recursive: true, force: true }); } catch { /* best effort */ }
 }
 
 function timeoutMs(): number {
@@ -153,6 +172,10 @@ export function startAsr(
     /** MEETING only: 'auto' (--min-speakers 2) or an exact count (--speakers N).
      *  Ignored when asrOnly (memos never diarize). */
     speakers?: SpeakerMode;
+    /** macOS Parakeet TDT version ('v3' default omits the flag; 'v2' passes --model-version v2). */
+    modelVersion?: 'v3' | 'v2';
+    /** macOS private per-job custom-vocabulary config written to <userData>/asr-tmp/<uuid>/vocab.json. */
+    vocabPayload?: MacVocabPayload | null;
     onProgress?: (phase: 'downloading_models') => void;
   },
 ): {
@@ -174,16 +197,44 @@ export function startAsr(
     };
   }
 
-  const { command, args } = invocation(wavPath, asrOnly, opts?.speakers);
   const isOverride = !!process.env.STELLAR_ASR_CMD;
+  let jobTmp: string | null = null;
+  const extraMacFlags: string[] = [];
+  if (!isWin) {
+    if (opts?.modelVersion === 'v2') {
+      extraMacFlags.push('--model-version', 'v2');
+    }
+    if (opts?.vocabPayload && opts.vocabPayload.terms.length > 0) {
+      const candidateDir = join(asrTmpRoot(), randomUUID());
+      try {
+        mkdirSync(candidateDir, { recursive: true, mode: 0o700 });
+        const vocabFile = join(candidateDir, 'vocab.json');
+        writeFileSync(vocabFile, JSON.stringify(opts.vocabPayload), { mode: 0o600 });
+        jobTmp = candidateDir;
+        extraMacFlags.push('--custom-vocab', vocabFile);
+      } catch {
+        try { rmSync(candidateDir, { recursive: true, force: true }); } catch { /* best effort */ }
+      }
+    }
+  }
+
+  const { command, args } = invocation(wavPath, asrOnly, opts?.speakers, extraMacFlags);
   // Windows (non-test): run the wrapper via Electron-as-Node and point its model
   // cache at the app's real userData dir. Under the test override we keep the
   // existing env passthrough (opts.env undefined → the test's process.env flows).
+  // Also Windows: a private per-job folder for whisper-cli's transcript JSON, removed
+  // when the job ends however it ends (the wrapper falls back to the OS temp folder
+  // if this one cannot be made).
+  if (isWin && !isOverride) {
+    jobTmp = join(asrTmpRoot(), randomUUID());
+    try { mkdirSync(jobTmp, { recursive: true }); } catch { jobTmp = null; }
+  }
   const env =
     isWin && !isOverride
       ? {
           ELECTRON_RUN_AS_NODE: '1',
           STELLAR_WHISPER_MODEL_DIR: join(app.getPath('userData'), 'models'),
+          ...(jobTmp ? { STELLAR_ASR_TMP_DIR: jobTmp } : {}),
         }
       : undefined;
   // cwd: the sidecar's own directory (so it can resolve sibling resources). On
@@ -210,6 +261,12 @@ export function startAsr(
       }
     },
   });
+
+  if (jobTmp) {
+    const dir = jobTmp;
+    const removeJobTmp = (): void => { try { rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ } };
+    handle.promise.then(removeJobTmp, removeJobTmp);
+  }
 
   const result = handle.promise.then(({ stdout }) => parseAsrOutput(stdout));
   return { handle, result };

@@ -66,7 +66,7 @@ function defaultBinary(): string {
   if (isWin) {
     // Windows: a pure-Node CJS wrapper (spawns whisper-cli.exe as a child). It is
     // shipped via extraResources to <resources>/StellarASR/stellar-asr.cjs and run
-    // through Electron-as-Node (see invocation()/startAsr()).
+    // as an Electron utility process (see invocation()/startAsr()).
     if (app.isPackaged) {
       return join(process.resourcesPath, 'StellarASR', 'stellar-asr.cjs');
     }
@@ -109,7 +109,7 @@ function invocation(
   asrOnly: boolean,
   speakers?: SpeakerMode,
   extraMacFlags: string[] = [],
-): { command: string; args: string[] } {
+): { command: string; args: string[]; utility?: boolean } {
   const flags = [...(asrOnly ? ['--asr-only'] : speakerFlags(speakers)), ...(!isWin ? extraMacFlags : [])];
   const override = process.env.STELLAR_ASR_CMD;
   if (override) {
@@ -118,9 +118,10 @@ function invocation(
     return { command, args: [...rest, wavPath, ...flags] };
   }
   if (isWin) {
-    // The wrapper is a Node script; run it through Electron-as-Node (execPath +
-    // ELECTRON_RUN_AS_NODE in startAsr) so no separate node.exe is required.
-    return { command: process.execPath, args: [asrBinaryPath(), wavPath, ...flags] };
+    // The wrapper is a Node script. A utility process runs it with Electron's own Node:
+    // no separate node.exe, and no ELECTRON_RUN_AS_NODE, which the packaged app ignores
+    // (docs/WINDOWS-FUSES-DESIGN.md).
+    return { command: asrBinaryPath(), args: [wavPath, ...flags], utility: true };
   }
   return { command: asrBinaryPath(), args: [wavPath, ...flags] };
 }
@@ -218,9 +219,8 @@ export function startAsr(
     }
   }
 
-  const { command, args } = invocation(wavPath, asrOnly, opts?.speakers, extraMacFlags);
-  // Windows (non-test): run the wrapper via Electron-as-Node and point its model
-  // cache at the app's real userData dir. Under the test override we keep the
+  const { command, args, utility } = invocation(wavPath, asrOnly, opts?.speakers, extraMacFlags);
+  // Windows (non-test): point the wrapper's model cache at the app's real userData dir. Under the test override we keep the
   // existing env passthrough (opts.env undefined → the test's process.env flows).
   // Also Windows: a private per-job folder for whisper-cli's transcript JSON, removed
   // when the job ends however it ends (the wrapper falls back to the OS temp folder
@@ -232,14 +232,13 @@ export function startAsr(
   const env =
     isWin && !isOverride
       ? {
-          ELECTRON_RUN_AS_NODE: '1',
           STELLAR_WHISPER_MODEL_DIR: join(app.getPath('userData'), 'models'),
           ...(jobTmp ? { STELLAR_ASR_TMP_DIR: jobTmp } : {}),
         }
       : undefined;
   // cwd: the sidecar's own directory (so it can resolve sibling resources). On
-  // POSIX non-override `command` IS the binary; otherwise (win32 Electron-as-Node,
-  // or the test override where command is 'node') the real target is asrBinaryPath().
+  // POSIX non-override `command` IS the binary; otherwise (win32, or the test override
+  // where command is 'node') the real target is asrBinaryPath().
   const cwd = dirname(!isWin && command.startsWith('/') ? command : asrBinaryPath());
   // On win32 the whisper-cli sidecar emits "...progress = 42%" lines during a long
   // CPU transcription; count those as activity too so the wall-clock deadline keeps
@@ -253,6 +252,7 @@ export function startAsr(
     timeoutMs: timeoutMs(),
     cwd,
     env,
+    utility,
     isProgressLine: isProgress,
     onStderrLine: (line) => {
       if (opts?.onProgress && !sawDownload && isModelDownloadLine(line)) {

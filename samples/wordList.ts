@@ -644,3 +644,49 @@ export function applyWordList(
     ? { text: current, fixes, disfluenciesRemoved, settled }
     : { text: current, fixes, settled };
 }
+
+// ---------------------------------------------------------------------------
+// The saved list (settings key `word_list`, the same JSON on Mac and iPhone)
+// ---------------------------------------------------------------------------
+
+/** Wrong spellings kept per word. */
+export const MAX_SOUNDS_LIKE = 20;
+
+/** One saved entry. `soundsLike` is always an array (empty = fix casing only). */
+export type SavedWordRule = { word: string; soundsLike: string[] };
+
+const CONTROL_RE = /[\u0000-\u001F\u007F]/g;
+
+function cleanEntry(v: unknown): string {
+  if (typeof v !== 'string') return '';
+  return v.replace(CONTROL_RE, ' ').normalize('NFC').trim().replace(/\s+/gu, ' ').slice(0, MAX_WORD_LENGTH);
+}
+
+/**
+ * Bound and tidy whatever came from the renderer or from the database: strings
+ * only, no control characters, capped lengths and counts, no empty words, no
+ * repeated wrong spellings inside one entry. Never throws.
+ */
+export function sanitizeWordRules(input: unknown): SavedWordRule[] {
+  if (!Array.isArray(input)) return [];
+  const out: SavedWordRule[] = [];
+  for (const item of input) {
+    if (out.length >= MAX_WORD_RULES) break;
+    if (!item || typeof item !== 'object') continue;
+    const word = cleanEntry((item as { word?: unknown }).word);
+    if (word.length === 0) continue;
+    const rawVariants = (item as { soundsLike?: unknown }).soundsLike;
+    const seen = new Set<string>([word.toLowerCase()]);
+    const soundsLike: string[] = [];
+    for (const v of Array.isArray(rawVariants) ? rawVariants : []) {
+      if (soundsLike.length >= MAX_SOUNDS_LIKE) break;
+      const variant = cleanEntry(v);
+      const key = variant.toLowerCase();
+      if (variant.length === 0 || seen.has(key)) continue;
+      seen.add(key);
+      soundsLike.push(variant);
+    }
+    out.push({ word, soundsLike });
+  }
+  return out;
+}
